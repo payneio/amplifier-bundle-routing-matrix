@@ -21,7 +21,7 @@ async def mount(coordinator: Any, config: dict[str, Any] | None = None) -> None:
     """
     config = config or {}
 
-    from .matrix_loader import compose_matrix, load_matrix
+    from .matrix_loader import compose_matrix, load_matrix, validate_matrix_config
 
     # --- Locate the routing directory ---
     # Accept an explicit override for testing; otherwise use __file__ traversal
@@ -102,12 +102,24 @@ async def mount(coordinator: Any, config: dict[str, Any] | None = None) -> None:
         if capability_overrides:
             effective_matrix = compose_matrix(effective_matrix, capability_overrides)
 
-    # --- Store in session state (modes pattern) ---
-    if hasattr(coordinator, "session_state"):
-        coordinator.session_state["routing_matrix"] = {
-            "name": base_matrix.get("name", default_matrix_name),
-            "roles": effective_matrix,
-        }
+    # --- Validate composed matrix config values ---
+    # Catches provider-declared `choice` fields (e.g. reasoning_effort) set to
+    # invalid values that the provider would otherwise silently warn about and
+    # ignore, leaving the setting inert (the historical `extra_high` bug).
+    if effective_matrix:
+        _validation_providers = coordinator.get("providers") or {}
+        config_errors = validate_matrix_config(
+            {"roles": effective_matrix}, _validation_providers, coordinator
+        )
+        if config_errors:
+            logger.warning("[ROUTING] Invalid config in matrix %s:", matrix_path)
+            for err in config_errors:
+                logger.warning("[ROUTING]   %s", err)
+            logger.warning(
+                "[ROUTING]   These settings are IGNORED by the provider. "
+                "Fix with: amplifier routing edit %s",
+                default_matrix_name,
+            )
 
     # --- Register the model_role_resolver capability ---
     # Consumers: tool-delegate, hooks-session-naming, tool-recipes, tool-skills.
@@ -175,9 +187,23 @@ async def mount(coordinator: Any, config: dict[str, Any] | None = None) -> None:
                 preresolved_models=preresolved_models,
             )
             if resolved:
-                agent_cfg["provider_preferences"] = [
-                    {"provider": r["provider"], "model": r["model"]} for r in resolved
-                ]
+                # Preserve the per-candidate `config` block (e.g. reasoning_effort)
+                # declared in the matrix. ProviderPreference.from_dict() reads this
+                # key and merges it into the child provider's mount config, so
+                # dropping it here made every `config:` block in the shipped
+                # matrices dead data.
+                prefs: list[dict[str, Any]] = []
+                for r in resolved:
+                    pref: dict[str, Any] = {
+                        "provider": r["provider"],
+                        "model": r["model"],
+                    }
+                    # Omitted when empty, matching ProviderPreference.to_dict(), so
+                    # candidates with no config stay byte-identical to before.
+                    if r.get("config"):
+                        pref["config"] = r["config"]
+                    prefs.append(pref)
+                agent_cfg["provider_preferences"] = prefs
 
         # Resolve all agents concurrently — wall-time becomes single longest
         # latency rather than sum of all latencies.  Each coroutine writes only

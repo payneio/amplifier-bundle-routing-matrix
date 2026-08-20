@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
 from amplifier_module_hooks_routing.resolver import (
     _resolve_glob,
     find_provider_by_type,
     resolve_model_role,
 )
-
+from amplifier_module_hooks_routing.resolver_class import MatrixModelRoleResolver
 
 # ---------------------------------------------------------------------------
 # Helper to build mock providers dict
@@ -68,13 +68,19 @@ class TestFindProviderByType:
 class TestResolveModelRole:
     @pytest.mark.asyncio
     async def test_resolve_single_role_matches(self, sample_roles: dict) -> None:
-        """Role in matrix, provider installed, returns match."""
+        """Role in matrix, provider installed, returns match.
+
+        ``result[0]["provider"]`` is the *matched mount key* (here
+        "provider-anthropic", the actual providers-dict key), not the bare
+        "anthropic" written in the matrix candidate -- see resolve_model_role's
+        docstring on why the matched key must be returned.
+        """
         providers = {"provider-anthropic": _make_provider()}
 
         result = await resolve_model_role(["general"], sample_roles, providers)
 
         assert len(result) == 1
-        assert result[0]["provider"] == "anthropic"
+        assert result[0]["provider"] == "provider-anthropic"
         assert result[0]["model"] == "claude-sonnet-4-20250514"
 
     @pytest.mark.asyncio
@@ -87,7 +93,7 @@ class TestResolveModelRole:
         )
 
         assert len(result) == 1
-        assert result[0]["provider"] == "openai"
+        assert result[0]["provider"] == "provider-openai"
         assert result[0]["model"] == "gpt-4o-mini"
 
     @pytest.mark.asyncio
@@ -102,7 +108,7 @@ class TestResolveModelRole:
         result = await resolve_model_role(["coding"], sample_roles, providers)
 
         assert len(result) == 1
-        assert result[0]["provider"] == "openai"
+        assert result[0]["provider"] == "provider-openai"
         assert result[0]["model"] == "gpt-4o"
 
     @pytest.mark.asyncio
@@ -126,7 +132,7 @@ class TestResolveModelRole:
         result = await resolve_model_role(["coding"], roles, providers)
 
         assert len(result) == 1
-        assert result[0]["provider"] == "anthropic"
+        assert result[0]["provider"] == "provider-anthropic"
         # Sorted descending, sonnet-4 > sonnet-3.5
         assert result[0]["model"] == "claude-sonnet-4-20250514"
 
@@ -200,7 +206,14 @@ class TestResolveModelRole:
 
     @pytest.mark.asyncio
     async def test_resolve_provider_type_flexible_matching(self) -> None:
-        """'anthropic' matches 'provider-anthropic' key."""
+        """'anthropic' matches 'provider-anthropic' key.
+
+        The *matching* is flexible (bare "anthropic" finds the
+        "provider-anthropic" key); the *returned* provider identifier is the
+        matched key itself, not the bare candidate string -- downstream
+        consumers re-match against the same providers dict / mount plan and
+        need the exact key that was actually found.
+        """
         providers = {"provider-anthropic": _make_provider()}
         roles = {
             "general": {
@@ -214,7 +227,7 @@ class TestResolveModelRole:
         result = await resolve_model_role(["general"], roles, providers)
 
         assert len(result) == 1
-        assert result[0]["provider"] == "anthropic"
+        assert result[0]["provider"] == "provider-anthropic"
 
     @pytest.mark.asyncio
     async def test_resolve_list_models_failure_skips(self) -> None:
@@ -236,7 +249,7 @@ class TestResolveModelRole:
         result = await resolve_model_role(["coding"], roles, providers)
 
         assert len(result) == 1
-        assert result[0]["provider"] == "openai"
+        assert result[0]["provider"] == "provider-openai"
         assert result[0]["model"] == "gpt-4o"
 
     @pytest.mark.asyncio
@@ -259,7 +272,7 @@ class TestResolveModelRole:
         result = await resolve_model_role(["coding"], roles, providers)
 
         assert len(result) == 1
-        assert result[0]["provider"] == "openai"
+        assert result[0]["provider"] == "provider-openai"
 
 
 # ---------------------------------------------------------------------------
@@ -462,7 +475,12 @@ class TestBareTypeFallbackAgainstMultiInstanceProviders:
             "Expected 'fast' role to resolve to one candidate via the "
             "bare-type coordinator fallback, got: %r" % (result,)
         )
-        assert result[0]["provider"] == "anthropic"
+        # The returned "provider" is the matched mount key -- the priority-1
+        # (default) instance the fallback selected -- not the matrix's bare
+        # "anthropic" string. Downstream consumers (loop-streaming,
+        # hooks-session-naming) re-match this exact key against the same
+        # providers dict; a bare type here would never match "anthropic-sonnet".
+        assert result[0]["provider"] == "anthropic-sonnet"
         assert result[0]["model"] == "claude-haiku-4-5-20251001"
 
     @pytest.mark.asyncio
@@ -486,6 +504,225 @@ class TestBareTypeFallbackAgainstMultiInstanceProviders:
         }
 
         result = await resolve_model_role(["fast"], roles, providers)
+
+        assert result == []
+
+
+# ---------------------------------------------------------------------------
+# MatrixModelRoleResolver.resolve() must forward its own coordinator to
+# resolve_model_role(). The constructor accepts and stores `coordinator`
+# (see resolver_class.py's ``self._coordinator = coordinator``), but the
+# resolve() method previously never passed it on to resolve_model_role(),
+# leaving the bare-type-vs-multi-instance fallback (see
+# TestBareTypeFallbackAgainstMultiInstanceProviders above) permanently dead
+# for the *only* call path every real consumer (tool-delegate,
+# hooks-session-naming, tool-recipes, tool-skills) actually uses. This is a
+# regression test for that gap, not for find_provider_by_type/
+# resolve_model_role themselves (already covered above).
+# ---------------------------------------------------------------------------
+
+
+class TestMatrixModelRoleResolverForwardsCoordinator:
+    @pytest.mark.asyncio
+    async def test_resolve_forwards_coordinator_for_bare_type_fallback(self) -> None:
+        """A single anthropic instance mounted with an explicit `id:` (e.g. a
+        user's settings.yaml sets `id: anthropic-opus`) is keyed
+        'anthropic-opus' in coordinator.providers, not the bare module type
+        'anthropic' a matrix candidate names. Resolution must still succeed
+        via the coordinator config fallback -- but only if resolve() actually
+        forwards the coordinator it was constructed with.
+        """
+        anthropic_opus = _make_provider(
+            models=["claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5"]
+        )
+        providers = {"anthropic-opus": anthropic_opus}
+        roles = {
+            "fast": {
+                "description": "Fast tasks",
+                "candidates": [
+                    {"provider": "anthropic", "model": "claude-haiku-*"},
+                ],
+            },
+        }
+        coordinator = _make_coordinator_with_provider_specs(
+            [{"module": "provider-anthropic", "id": "anthropic-opus", "config": {}}]
+        )
+
+        resolver = MatrixModelRoleResolver(
+            matrix_roles=roles,
+            providers=providers,
+            matrix_name="anthropic",
+            coordinator=coordinator,
+        )
+
+        result = await resolver.resolve("fast")
+
+        assert len(result) == 1, (
+            "resolver.resolve('fast') must resolve via the coordinator "
+            "fallback exactly like resolve_model_role(coordinator=...) does "
+            "directly -- got: %r. If this is empty, resolve() is not "
+            "forwarding self._coordinator to resolve_model_role()." % (result,)
+        )
+        # This is the crux of the still-unfixed downstream defect: the
+        # returned provider must be "anthropic-opus" (the actual mounted
+        # key), not the bare "anthropic" matrix type -- otherwise every
+        # consumer's own exact/prefix-based provider lookup (loop-streaming,
+        # hooks-session-naming) can never re-match it.
+        assert result[0].provider == "anthropic-opus"
+        assert result[0].model == "claude-haiku-4-5"
+
+    @pytest.mark.asyncio
+    async def test_resolve_without_coordinator_still_returns_empty(self) -> None:
+        """Backward compatibility: a resolver built without a coordinator
+        (e.g. in a test double) must still return [] rather than raising,
+        for a bare-type candidate with no exact provider key match."""
+        providers = {"anthropic-opus": _make_provider(models=["claude-haiku-4-5"])}
+        roles = {
+            "fast": {
+                "description": "Fast tasks",
+                "candidates": [
+                    {"provider": "anthropic", "model": "claude-haiku-*"},
+                ],
+            },
+        }
+        resolver = MatrixModelRoleResolver(
+            matrix_roles=roles,
+            providers=providers,
+            matrix_name="anthropic",
+        )
+
+        result = await resolver.resolve("fast")
+
+        assert result == []
+
+
+# ---------------------------------------------------------------------------
+# End-to-end regression: the resolved "provider" identifier must be usable
+# by a real consumer's own match loop, not just non-empty. Extends the
+# TestBareTypeFallbackAgainstMultiInstanceProviders / ForwardsCoordinator
+# coverage above (which only asserted resolution *succeeded*) with the
+# actual downstream re-match every consumer performs -- reproducing
+# amplifier-module-loop-streaming's _via_role_resolver() match loop
+# verbatim (see repro_routing_defect.py Section D for the full harness).
+# ---------------------------------------------------------------------------
+
+
+def _consumer_match(pref_provider: str, providers: dict) -> tuple[str, Any] | None:
+    """Verbatim consumer-side match loop.
+
+    Copied from amplifier-module-loop-streaming's
+    ``StreamingOrchestrator._resolve_goal_model._via_role_resolver()``
+    (``amplifier_module_loop_streaming/__init__.py`` ~line 1500). Every
+    ``ProviderPreference.provider`` this resolver produces must survive this
+    exact re-match against the same ``providers`` dict it was resolved
+    against, or the resolution is a phantom success: it reports a candidate
+    but no consumer can ever act on it.
+    """
+    for name, provider in providers.items():
+        if pref_provider in (
+            name,
+            name.replace("provider-", ""),
+            f"provider-{pref_provider}",
+        ):
+            return (name, provider)
+    return None
+
+
+class TestResolvedProviderIsConsumerMatchable:
+    """Regression coverage for the gap 903305d alone did not close: a
+    resolved candidate whose "provider" a real consumer can't re-match is
+    indistinguishable, from the caller's side, from no resolution at all.
+    """
+
+    @pytest.mark.asyncio
+    async def test_id_bearing_single_instance_resolves_and_is_matchable(
+        self,
+    ) -> None:
+        """Production scenario: one Anthropic instance, `id: anthropic-opus`
+        in settings.yaml, keyed 'anthropic-opus' in coordinator.providers.
+        Must both resolve AND be re-matchable by a downstream consumer.
+        """
+        anthropic_opus = _make_provider(
+            models=["claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5"]
+        )
+        providers = {"anthropic-opus": anthropic_opus}
+        roles = {
+            "fast": {
+                "description": "Fast tasks",
+                "candidates": [
+                    {"provider": "anthropic", "model": "claude-haiku-*"},
+                ],
+            },
+        }
+        coordinator = _make_coordinator_with_provider_specs(
+            [{"module": "provider-anthropic", "id": "anthropic-opus", "config": {}}]
+        )
+
+        result = await resolve_model_role(
+            ["fast"], roles, providers, coordinator=coordinator
+        )
+
+        assert len(result) == 1
+        match = _consumer_match(result[0]["provider"], providers)
+        assert match is not None, (
+            f"Resolved provider {result[0]['provider']!r} could not be "
+            f"re-matched by the consumer's own lookup against "
+            f"providers={providers!r} -- this is the exact production "
+            "defect (resolution succeeds, but no consumer can act on it)."
+        )
+        assert match == ("anthropic-opus", anthropic_opus)
+
+    @pytest.mark.asyncio
+    async def test_single_instance_no_id_unchanged(self) -> None:
+        """No `id:` set -- single instance keyed by its own module type
+        (the pre-existing, non-multi-instance case). Must resolve exactly
+        as before this fix: matched name equals the bare type because
+        that *is* the mount key, so the returned provider is unchanged
+        and trivially matchable.
+        """
+        providers = {"anthropic": _make_provider(models=["claude-haiku-4-5"])}
+        roles = {
+            "fast": {
+                "description": "Fast tasks",
+                "candidates": [
+                    {"provider": "anthropic", "model": "claude-haiku-*"},
+                ],
+            },
+        }
+
+        # No coordinator needed: first loop of find_provider_by_type finds
+        # the exact key directly, bypassing the coordinator-spec fallback
+        # entirely -- confirms this path is untouched by the fix.
+        result = await resolve_model_role(["fast"], roles, providers)
+
+        assert len(result) == 1
+        assert result[0]["provider"] == "anthropic"
+        match = _consumer_match(result[0]["provider"], providers)
+        assert match is not None
+        assert match[0] == "anthropic"
+
+    @pytest.mark.asyncio
+    async def test_genuinely_absent_provider_still_returns_empty(self) -> None:
+        """No installed provider serves the role at all (not an id-mismatch
+        case -- the provider module itself isn't mounted). Must stay a loud,
+        honest [] rather than fabricating a match.
+        """
+        providers = {"provider-openai": _make_provider()}
+        roles = {
+            "fast": {
+                "description": "Fast tasks",
+                "candidates": [
+                    {"provider": "anthropic", "model": "claude-haiku-*"},
+                ],
+            },
+        }
+        coordinator = _make_coordinator_with_provider_specs(
+            [{"module": "provider-openai", "id": "openai-main", "config": {}}]
+        )
+
+        result = await resolve_model_role(
+            ["fast"], roles, providers, coordinator=coordinator
+        )
 
         assert result == []
 
@@ -765,3 +1002,205 @@ class TestPreresolvedModels:
 
         assert result[0]["model"] == "claude-sonnet-4-20250514"
         provider.list_models.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# MatrixModelRoleResolver session-lifetime cache -- resolve() must reuse a
+# single instance-level preresolved_models dict across calls so a resolver
+# constructed once per session (see __init__.py's
+# ``coordinator.register_capability("model_role_resolver", _resolver)``) does
+# not re-fetch a provider's model list on every resolve() call. Regression
+# coverage for the gap where resolve() called resolve_model_role() without
+# ever passing preresolved_models, defeating the caching mechanism that
+# already existed in resolve_model_role/_resolve_glob (see
+# TestPreresolvedModels above, which covers that lower layer directly).
+# ---------------------------------------------------------------------------
+
+
+class TestMatrixModelRoleResolverCachesModelLists:
+    @pytest.mark.asyncio
+    async def test_second_resolve_reuses_cached_model_list(self) -> None:
+        """Two consecutive resolve() calls for the same glob-based role must
+        only hit list_models() once -- the load-bearing proof for this fix."""
+        provider = _make_provider(
+            models=["claude-haiku-4-5-20251001", "claude-haiku-3"]
+        )
+        providers = {"anthropic": provider}
+        roles = {
+            "fast": {
+                "description": "Fast tasks",
+                "candidates": [
+                    {"provider": "anthropic", "model": "claude-haiku-*"},
+                ],
+            },
+        }
+        resolver = MatrixModelRoleResolver(
+            matrix_roles=roles, providers=providers, matrix_name="anthropic"
+        )
+
+        first = await resolver.resolve("fast")
+        second = await resolver.resolve("fast")
+
+        assert first[0].model == "claude-haiku-4-5-20251001"
+        assert second[0].model == "claude-haiku-4-5-20251001"
+        assert provider.list_models.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_cached_list_survives_a_later_transient_failure(self) -> None:
+        """Once a provider's model list has been fetched and cached, a
+        subsequent list_models() failure must NOT demote the caller -- the
+        cached list is used and the correct model still resolves. This is the
+        actual defect: before this fix, resolve() never populated a durable
+        cache, so every call re-hit list_models(), and a transient failure on
+        any call silently returned no candidates (caller falls back to a
+        different model)."""
+        provider = _make_provider(
+            models=["claude-haiku-4-5-20251001", "claude-haiku-3"]
+        )
+        providers = {"anthropic": provider}
+        roles = {
+            "fast": {
+                "description": "Fast tasks",
+                "candidates": [
+                    {"provider": "anthropic", "model": "claude-haiku-*"},
+                ],
+            },
+        }
+        resolver = MatrixModelRoleResolver(
+            matrix_roles=roles, providers=providers, matrix_name="anthropic"
+        )
+
+        first = await resolver.resolve("fast")
+        assert first[0].model == "claude-haiku-4-5-20251001"
+
+        # Simulate a transient network failure on any further list_models() call.
+        provider.list_models.side_effect = RuntimeError("boom")
+
+        second = await resolver.resolve("fast")
+
+        assert len(second) == 1, (
+            "second resolve() must still return the cached candidate rather "
+            "than silently falling back to no candidates"
+        )
+        assert second[0].model == "claude-haiku-4-5-20251001"
+
+    @pytest.mark.asyncio
+    async def test_single_resolve_on_fresh_instance_still_resolves(self) -> None:
+        """Regression guard: the empty-cache path (a single resolve() call)
+        is unchanged -- it still fetches and resolves correctly."""
+        provider = _make_provider(models=["claude-haiku-4-5-20251001"])
+        providers = {"anthropic": provider}
+        roles = {
+            "fast": {
+                "description": "Fast tasks",
+                "candidates": [
+                    {"provider": "anthropic", "model": "claude-haiku-*"},
+                ],
+            },
+        }
+        resolver = MatrixModelRoleResolver(
+            matrix_roles=roles, providers=providers, matrix_name="anthropic"
+        )
+
+        result = await resolver.resolve("fast")
+
+        assert result[0].model == "claude-haiku-4-5-20251001"
+        provider.list_models.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_two_different_roles_sharing_a_provider_share_the_cache(
+        self,
+    ) -> None:
+        """Two different roles that both glob-match against the same provider
+        must share the one cached model list -- list_models() is still only
+        awaited once across both role resolutions."""
+        provider = _make_provider(
+            models=["claude-haiku-4-5-20251001", "claude-sonnet-4-20250514"]
+        )
+        providers = {"anthropic": provider}
+        roles = {
+            "fast": {
+                "description": "Fast tasks",
+                "candidates": [
+                    {"provider": "anthropic", "model": "claude-haiku-*"},
+                ],
+            },
+            "coding": {
+                "description": "Code gen",
+                "candidates": [
+                    {"provider": "anthropic", "model": "claude-sonnet-*"},
+                ],
+            },
+        }
+        resolver = MatrixModelRoleResolver(
+            matrix_roles=roles, providers=providers, matrix_name="anthropic"
+        )
+
+        fast_result = await resolver.resolve("fast")
+        coding_result = await resolver.resolve("coding")
+
+        assert fast_result[0].model == "claude-haiku-4-5-20251001"
+        assert coding_result[0].model == "claude-sonnet-4-20250514"
+        assert provider.list_models.await_count == 1
+
+
+# ---------------------------------------------------------------------------
+# MatrixModelRoleResolver.known_roles -- optional part of the
+# model_role_resolver contract. Consumers (tool-delegate) turn this into a
+# JSON-Schema enum, so order and immutability are load-bearing.
+# ---------------------------------------------------------------------------
+
+
+class TestKnownRoles:
+    @staticmethod
+    def _make(roles: dict) -> MatrixModelRoleResolver:
+        return MatrixModelRoleResolver(
+            matrix_roles=roles,
+            providers={},
+            matrix_name="balanced",
+        )
+
+    def test_exposes_matrix_role_names(self) -> None:
+        resolver = self._make(
+            {
+                "general": {"candidates": []},
+                "fast": {"candidates": []},
+                "coding": {"candidates": []},
+            }
+        )
+        assert set(resolver.known_roles) == {"general", "fast", "coding"}
+
+    def test_preserves_declaration_order_not_sorted(self) -> None:
+        """Matrix order is curated and is what hooks-routing injects into
+        session context. Alphabetising here would desync the two surfaces."""
+        resolver = self._make(
+            {
+                "general": {"candidates": []},
+                "fast": {"candidates": []},
+                "coding": {"candidates": []},
+                "ui-coding": {"candidates": []},
+            }
+        )
+        assert resolver.known_roles == ("general", "fast", "coding", "ui-coding")
+        assert resolver.known_roles != tuple(sorted(resolver.known_roles))
+
+    def test_reflects_composed_matrix_including_overrides(self) -> None:
+        """mount() passes the *effective* matrix (base + config overrides), so a
+        role added by an override must appear in known_roles."""
+        resolver = self._make(
+            {
+                "general": {"candidates": []},
+                "house-special": {"candidates": []},
+            }
+        )
+        assert "house-special" in resolver.known_roles
+
+    def test_is_a_tuple_snapshot_not_a_live_view(self) -> None:
+        roles = {"general": {"candidates": []}}
+        resolver = self._make(roles)
+        roles["injected-later"] = {"candidates": []}
+        assert isinstance(resolver.known_roles, tuple)
+        assert resolver.known_roles == ("general",)
+
+    def test_empty_matrix_yields_empty_tuple(self) -> None:
+        assert self._make({}).known_roles == ()

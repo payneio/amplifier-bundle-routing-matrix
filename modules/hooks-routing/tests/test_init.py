@@ -45,6 +45,18 @@ def _make_coordinator(
     return coordinator
 
 
+def _resolver_from(coordinator: MagicMock) -> Any:
+    """Return the model_role_resolver mount() registered, or None.
+
+    The composed matrix is no longer mirrored into session_state -- the
+    registered resolver is the only surface. Tests read it from here.
+    """
+    for call in coordinator.register_capability.call_args_list:
+        if call.args and call.args[0] == "model_role_resolver":
+            return call.args[1]
+    return None
+
+
 def _write_matrix(tmp_path: Path, name: str = "balanced") -> Path:
     """Write a minimal matrix YAML and return the routing dir."""
     routing_dir = tmp_path / "routing"
@@ -212,18 +224,22 @@ class TestMount:
         )
 
         # The effective matrix should have the override applied to "fast"
-        stored = coordinator.session_state["routing_matrix"]
-        assert stored["roles"]["fast"]["candidates"] == [
+        stored = _resolver_from(coordinator)._matrix_roles
+        assert stored["fast"]["candidates"] == [
             {"provider": "anthropic", "model": "claude-haiku-3"},
         ]
         # "general" should remain unchanged from the base matrix
-        assert stored["roles"]["general"]["candidates"] == [
+        assert stored["general"]["candidates"] == [
             {"provider": "anthropic", "model": "claude-sonnet-4-20250514"},
         ]
 
     @pytest.mark.asyncio
-    async def test_mount_stores_session_state(self, tmp_path: Path) -> None:
-        """Mount stores routing matrix info in session_state."""
+    async def test_mount_exposes_matrix_via_resolver(self, tmp_path: Path) -> None:
+        """Mount exposes the composed matrix via the registered resolver.
+
+        The matrix is NOT mirrored into session_state -- that write was deleted
+        as vestigial. The model_role_resolver capability is the only surface.
+        """
         bundle_root = tmp_path / "bundle"
         routing_dir = bundle_root / "routing"
         routing_dir.mkdir(parents=True)
@@ -251,9 +267,12 @@ class TestMount:
             config={"default_matrix": "balanced", "_bundle_root": str(bundle_root)},
         )
 
-        assert "routing_matrix" in coordinator.session_state
-        assert coordinator.session_state["routing_matrix"]["name"] == "balanced"
-        assert "general" in coordinator.session_state["routing_matrix"]["roles"]
+        resolver = _resolver_from(coordinator)
+        assert resolver is not None, "mount() must register model_role_resolver"
+        assert resolver.name == "balanced"
+        assert "general" in resolver._matrix_roles
+        # And the composed matrix must NOT be mirrored into session_state.
+        assert "routing_matrix" not in coordinator.session_state
 
 
 # ---------------------------------------------------------------------------
@@ -316,16 +335,94 @@ class TestSessionStartHook:
         # Invoke the handler
         await session_start_handler("session:start", {})
 
-        # coder should have provider_preferences set
+        # coder should have provider_preferences set. The provider value is
+        # the matched providers-dict key ("provider-anthropic"), not the
+        # matrix's bare "anthropic" -- see resolve_model_role's docstring.
         assert "provider_preferences" in agents["coder"]
-        assert agents["coder"]["provider_preferences"][0]["provider"] == "anthropic"
+        assert (
+            agents["coder"]["provider_preferences"][0]["provider"]
+            == "provider-anthropic"
+        )
 
         # helper should resolve fast → openai
         assert "provider_preferences" in agents["helper"]
-        assert agents["helper"]["provider_preferences"][0]["provider"] == "openai"
+        assert (
+            agents["helper"]["provider_preferences"][0]["provider"]
+            == "provider-openai"
+        )
 
         # plain should not have provider_preferences
         assert "provider_preferences" not in agents["plain"]
+
+    @pytest.mark.asyncio
+    async def test_session_start_preserves_candidate_config(
+        self, tmp_path: Path
+    ) -> None:
+        """Matrix `config:` blocks must survive into provider_preferences.
+
+        resolve_model_role() returns {"provider", "model", "config"} per
+        candidate, and ProviderPreference.from_dict() reads the "config" key to
+        merge routing params (e.g. reasoning_effort) into the child provider's
+        mount config. _resolve_one() previously rebuilt each preference from
+        only "provider" and "model", silently discarding every `config:` block
+        in the shipped matrices.
+        """
+        bundle_root = tmp_path / "bundle"
+        routing_dir = bundle_root / "routing"
+        routing_dir.mkdir(parents=True)
+        content = textwrap.dedent("""\
+            name: balanced
+            description: "Test"
+            updated: "2026-01-01"
+            roles:
+              reasoning:
+                description: "Reasoning"
+                candidates:
+                  - provider: anthropic
+                    model: claude-sonnet-4-20250514
+                    config:
+                      reasoning_effort: high
+              fast:
+                description: "Fast"
+                candidates:
+                  - provider: openai
+                    model: gpt-4o-mini
+        """)
+        (routing_dir / "balanced.yaml").write_text(content)
+
+        agents = {
+            "thinker": {"model_role": "reasoning"},
+            "quick": {"model_role": "fast"},
+        }
+        providers = {"provider-anthropic": MagicMock(), "provider-openai": MagicMock()}
+        coordinator = _make_coordinator(providers=providers, agents=agents)
+
+        await mount(
+            coordinator,
+            config={"default_matrix": "balanced", "_bundle_root": str(bundle_root)},
+        )
+
+        session_start_handler = None
+        for call in coordinator.hooks.register.call_args_list:
+            if call.args[0] == "session:start":
+                session_start_handler = call.args[1]
+                break
+        assert session_start_handler is not None
+
+        await session_start_handler("session:start", {})
+
+        # Candidate that declares config: the block is carried through verbatim.
+        thinker_pref = agents["thinker"]["provider_preferences"][0]
+        assert thinker_pref["config"] == {"reasoning_effort": "high"}, (
+            "matrix `config:` block was dropped from provider_preferences -- "
+            "reasoning_effort never reaches the child provider"
+        )
+
+        # Candidate with no config: key omitted, matching ProviderPreference.to_dict().
+        quick_pref = agents["quick"]["provider_preferences"][0]
+        assert "config" not in quick_pref, (
+            "candidates without a `config:` block must not gain an empty config key"
+        )
 
 
 class TestProviderRequestHook:
@@ -456,8 +553,9 @@ class TestModelRoleResolverCapability:
             "Resolver returned an empty list for 'fast' role -- "
             "verify MatrixModelRoleResolver receives effective_matrix and providers."
         )
-        assert prefs[0].provider == "openai", (
-            f"Expected provider 'openai' for 'fast' role, got {prefs[0].provider!r}"
+        assert prefs[0].provider == "provider-openai", (
+            "Expected the matched providers-dict key 'provider-openai' for "
+            f"'fast' role, got {prefs[0].provider!r}"
         )
         assert prefs[0].model == "gpt-4o-mini", (
             f"Expected model 'gpt-4o-mini' for 'fast' role, got {prefs[0].model!r}"
@@ -551,7 +649,10 @@ class TestSessionStartParallelism:
             assert "provider_preferences" in agent_cfg, (
                 f"Agent '{name}' missing provider_preferences after parallel resolution"
             )
-            assert agent_cfg["provider_preferences"][0]["provider"] == "anthropic"
+            assert (
+                agent_cfg["provider_preferences"][0]["provider"]
+                == "provider-anthropic"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -606,13 +707,13 @@ class TestCustomRoutingDirs:
             },
         )
 
-        stored = coordinator.session_state["routing_matrix"]
-        assert stored["name"] == "ornith", (
+        resolver = _resolver_from(coordinator)
+        assert resolver is not None and resolver.name == "ornith", (
             "Matrix from custom_routing_dirs must load -- routing must NOT be "
-            f"disabled. Got: {stored}"
+            f"disabled. Got: {resolver}"
         )
-        assert "general" in stored["roles"]
-        assert stored["roles"]["general"]["candidates"] == [
+        assert "general" in resolver._matrix_roles
+        assert resolver._matrix_roles["general"]["candidates"] == [
             {"provider": "ornith", "model": "ornith-1.0-35b"},
         ]
 
@@ -666,8 +767,7 @@ class TestCustomRoutingDirs:
             },
         )
 
-        stored = coordinator.session_state["routing_matrix"]
-        assert stored["roles"]["general"]["candidates"] == [
+        assert _resolver_from(coordinator)._matrix_roles["general"]["candidates"] == [
             {"provider": "ornith", "model": "ornith-1.0-35b"},
         ], "Custom routing dir must take priority over the bundle's own routing dir"
 
@@ -704,8 +804,7 @@ class TestCustomRoutingDirs:
             },
         )
 
-        stored = coordinator.session_state["routing_matrix"]
-        assert stored["name"] == "balanced"
+        assert _resolver_from(coordinator).name == "balanced"
 
 
 # ---------------------------------------------------------------------------
@@ -780,7 +879,10 @@ class TestPreresolvedModelsFlow:
 
         # Agent must be resolved
         assert "provider_preferences" in agents["coder"]
-        assert agents["coder"]["provider_preferences"][0]["provider"] == "anthropic"
+        assert (
+            agents["coder"]["provider_preferences"][0]["provider"]
+            == "provider-anthropic"
+        )
         assert (
             agents["coder"]["provider_preferences"][0]["model"]
             == "claude-sonnet-4-20250514"
